@@ -1,0 +1,188 @@
+name: Build Real60FPS
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [Android32, Android64]
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create mod files
+        shell: bash
+        run: |
+          mkdir -p src
+          cat > mod.json <<'END_OF_FILE'
+          {
+              "geode": "6.1.0",
+              "gd": {
+                  "android": "2.2091"
+              },
+              "id": "myname.real60fps",
+              "name": "Real 60 FPS",
+              "version": "v1.0.0",
+              "developer": "MyName",
+              "description": "Ограничение 60 FPS, счётчик настоящих кадров и отключение частиц.",
+              "settings": {
+                  "limit-60": {
+                      "type": "bool",
+                      "name": "Держать 60 FPS",
+                      "default": true
+                  },
+                  "show-fps": {
+                      "type": "bool",
+                      "name": "Показывать FPS на уровне",
+                      "default": true
+                  },
+                  "no-particles": {
+                      "type": "bool",
+                      "name": "Отключить частицы на уровне",
+                      "default": true
+                  }
+              }
+          }
+          END_OF_FILE
+          cat > CMakeLists.txt <<'END_OF_FILE'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+
+          project(Real60FPS VERSION 1.0.0)
+
+          add_library(${PROJECT_NAME} SHARED src/main.cpp)
+
+          if (NOT DEFINED ENV{GEODE_SDK})
+              message(FATAL_ERROR "GEODE_SDK is not set")
+          endif()
+
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+          setup_geode_mod(${PROJECT_NAME})
+          END_OF_FILE
+          cat > about.md <<'END_OF_FILE'
+          # Real 60 FPS
+
+          Ограничивает игру 60 кадрами, показывает настоящий FPS и может отключить частицы на уровне.
+
+          Мод не делает слабое устройство быстрее: он только снижает часть нагрузки.
+          END_OF_FILE
+          cat > src/main.cpp <<'END_OF_FILE'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/MenuLayer.hpp>
+          #include <Geode/modify/PlayLayer.hpp>
+          #include <Geode/modify/CCParticleSystemQuad.hpp>
+          #include <chrono>
+
+          using namespace geode::prelude;
+
+          static bool g_hideParticles = false;
+
+          static void apply60FPS() {
+              if (Mod::get()->getSettingValue<bool>("limit-60")) {
+                  CCDirector::get()->setAnimationInterval(1.0 / 60.0);
+              }
+          }
+
+          // Счётчик настоящих кадров (по реальным часам, а не по игровому времени)
+          class FpsCounter : public CCNode {
+          protected:
+              CCLabelBMFont* m_label = nullptr;
+              std::chrono::steady_clock::time_point m_start;
+              int m_frames = 0;
+
+              bool init() override {
+                  if (!CCNode::init()) return false;
+
+                  m_label = CCLabelBMFont::create("FPS: --", "bigFont.fnt");
+                  m_label->setAnchorPoint({0.f, 1.f});
+                  m_label->setScale(0.35f);
+                  m_label->setOpacity(180);
+                  this->addChild(m_label);
+
+                  m_start = std::chrono::steady_clock::now();
+                  this->scheduleUpdate();
+                  return true;
+              }
+
+              void update(float) override {
+                  m_frames++;
+                  auto now = std::chrono::steady_clock::now();
+                  float seconds = std::chrono::duration<float>(now - m_start).count();
+                  if (seconds < 0.5f) return;
+
+                  // после паузы не показываем ложную просадку
+                  if (seconds < 2.f) {
+                      int fps = static_cast<int>(m_frames / seconds + 0.5f);
+                      m_label->setString(fmt::format("FPS: {}", fps).c_str());
+                  }
+                  m_frames = 0;
+                  m_start = now;
+              }
+
+          public:
+              static FpsCounter* create() {
+                  auto ret = new FpsCounter();
+                  if (ret->init()) {
+                      ret->autorelease();
+                      return ret;
+                  }
+                  delete ret;
+                  return nullptr;
+              }
+          };
+
+          class $modify(MenuLayer) {
+              bool init() {
+                  if (!MenuLayer::init()) return false;
+                  apply60FPS();
+                  return true;
+              }
+          };
+
+          class $modify(PlayLayer) {
+              bool init(GJGameLevel* level, bool dontCreateObjects) {
+                  g_hideParticles = Mod::get()->getSettingValue<bool>("no-particles");
+
+                  if (!PlayLayer::init(level, dontCreateObjects)) return false;
+                  apply60FPS();
+
+                  if (Mod::get()->getSettingValue<bool>("show-fps")) {
+                      if (auto counter = FpsCounter::create()) {
+                          auto size = CCDirector::get()->getWinSize();
+                          counter->setPosition({5.f, size.height - 5.f});
+                          this->addChild(counter, 1000);
+                      }
+                  }
+                  return true;
+              }
+          };
+
+          // Не рисуем частицы на уровне: меньше нагрузка на слабый эмулятор
+          class $modify(CCParticleSystemQuad) {
+              void draw() {
+                  if (g_hideParticles && PlayLayer::get()) return;
+                  CCParticleSystemQuad::draw();
+              }
+          };
+          END_OF_FILE
+
+      - uses: geode-sdk/build-geode-mod@main
+        with:
+          combine: true
+          target: ${{ matrix.target }}
+
+  package:
+    name: Package
+    runs-on: ubuntu-latest
+    needs: [build]
+    steps:
+      - uses: geode-sdk/build-geode-mod/combine@main
+        id: build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Real60FPS
+          path: ${{ steps.build.outputs.build-output }}
